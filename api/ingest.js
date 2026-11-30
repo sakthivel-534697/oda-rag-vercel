@@ -4,7 +4,8 @@ const fetch = require('node-fetch');
 const QDRANT_URL = (process.env.QDRANT_URL || '').replace(/\/+$/, '');
 const QDRANT_API_KEY = process.env.QDRANT_API_KEY;
 const COLLECTION_NAME = "enterprise_knowledge";
-const MODEL_NAME = "sentence-transformers/all-minilm-l6-v2";
+const DENSE_MODEL = "sentence-transformers/all-minilm-l6-v2";
+const SPARSE_MODEL = "Qdrant/bm25";
 
 module.exports = async (req, res) => {
   if (req.method !== 'POST') {
@@ -17,7 +18,7 @@ module.exports = async (req, res) => {
   }
 
   try {
-    // 1. Verify or create collection with 384 dimensions
+    // 1. Verify or create collection with named dense + BM25 sparse vectors
     const checkRes = await fetch(`${QDRANT_URL}/collections/${COLLECTION_NAME}`, {
       headers: { 'api-key': QDRANT_API_KEY }
     });
@@ -30,7 +31,12 @@ module.exports = async (req, res) => {
           'api-key': QDRANT_API_KEY
         },
         body: JSON.stringify({
-          vectors: { size: 384, distance: 'Cosine' }
+          vectors: {
+            dense: { size: 384, distance: 'Cosine' }
+          },
+          sparse_vectors: {
+            bm25: { modifier: 'idf' }
+          }
         })
       });
       if (!createRes.ok) {
@@ -39,12 +45,19 @@ module.exports = async (req, res) => {
       }
     }
 
-    // 2. Format points using Qdrant Cloud Inference Object
+    // 2. Format points using Qdrant Cloud Inference for both dense and BM25
+    const baseId = Date.now() * 1000;
     const points = docs.map((doc, i) => ({
-      id: Date.now() + i,
+      id: baseId + i,
       vector: {
-        text: doc.text,
-        model: MODEL_NAME
+        dense: {
+          text: doc.text,
+          model: DENSE_MODEL
+        },
+        bm25: {
+          text: doc.text,
+          model: SPARSE_MODEL
+        }
       },
       payload: {
         text: doc.text,
