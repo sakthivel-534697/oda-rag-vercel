@@ -4,7 +4,7 @@ import time
 import requests
 
 VERCEL_INGEST_URL = "https://oda-rag-vercel.vercel.app/api/ingest"
-CSV_FILE_PATH = r"C:\Users\SakthivelBoopathy\CX\Learning\KbDump.csv"
+CSV_FILE_PATH = r"C:\Users\SakthivelBoopathy\CX\Learning\KbFullDump.csv"
 
 
 def split_dense_policies(title: str, category: str, content: str, max_chunk_chars: int = 850) -> list[str]:
@@ -22,7 +22,8 @@ def split_dense_policies(title: str, category: str, content: str, max_chunk_char
     normalized = re.sub(r'\s{2,}([A-Za-z0-9®™&\'. -]{2,45}\s+Return Policy\b)', r'\n\1', normalized)
 
     segments = [seg.strip() for seg in normalized.split('\n') if seg.strip()]
-    prefix = f"[{title} - {category}] " if category else f"[{title}] "
+    has_valid_category = category and category.lower() != "no category"
+    prefix = f"[{title} - {category}] " if has_valid_category else f"[{title}] "
     chunks = []
     current_chunk = ""
 
@@ -62,7 +63,9 @@ def post_batch_with_retry(batch: list[dict], max_retries: int = 3) -> None:
     for attempt in range(1, max_retries + 1):
         try:
             resp = requests.post(VERCEL_INGEST_URL, json={"docs": batch}, timeout=45)
-            resp.raise_for_status()
+            if not resp.ok:
+                print(f"  Server response ({resp.status_code}): {resp.text}")
+                resp.raise_for_status()
             return
         except requests.RequestException as err:
             if attempt == max_retries:
@@ -84,8 +87,11 @@ def ingest_csv():
             rows = list(csv.DictReader(f))
 
     for row_idx, row in enumerate(rows, start=1):
+        article_id = (row.get("ID") or "").strip()
         title = (row.get("Title") or "").strip()
         category = (row.get("Categories") or "").strip()
+        locale = (row.get("Locale") or "").strip()
+        modified = (row.get("Modified") or "").strip()
         content = (row.get("Content") or "").strip()
 
         if not content:
@@ -96,8 +102,11 @@ def ingest_csv():
             all_docs.append({
                 "text": chunk,
                 "metadata": {
+                    "article_id": article_id,
                     "title": title,
                     "category": category,
+                    "locale": locale,
+                    "modified": modified,
                     "row_index": row_idx,
                     "chunk_index": chunk_idx
                 }
@@ -110,8 +119,8 @@ def ingest_csv():
     print(f"Parsed {len(rows)} CSV rows into {len(all_docs)} clean chunks.")
     print("Sample chunk 1:", all_docs[0]["text"][:200] + "...")
 
-    # Batches of 35 balance speed with Qdrant Cloud Inference latency on Vercel
-    batch_size = 35
+    # Batches of 10 prevent Qdrant Cloud Inference batch limits and Vercel 10s timeouts
+    batch_size = 10
     total_batches = (len(all_docs) + batch_size - 1) // batch_size
 
     for i in range(0, len(all_docs), batch_size):
