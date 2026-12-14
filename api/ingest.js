@@ -1,87 +1,128 @@
-'use strict';
-const fetch = require('node-fetch');
+import csv
+import re
+import time
+import requests
 
-const QDRANT_URL = (process.env.QDRANT_URL || '').replace(/\/+$/, '');
-const QDRANT_API_KEY = process.env.QDRANT_API_KEY;
-const COLLECTION_NAME = "enterprise_knowledge";
-const DENSE_MODEL = "sentence-transformers/all-minilm-l6-v2";
-const SPARSE_MODEL = "Qdrant/bm25";
+VERCEL_INGEST_URL = "https://oda-rag-vercel.vercel.app/api/ingest"
+CSV_FILE_PATH = r"C:\Users\SakthivelBoopathy\CX\Learning\KbDump.csv"
 
-module.exports = async (req, res) => {
-  if (req.method !== 'POST') {
-    return res.status(405).json({ error: 'Method Not Allowed' });
-  }
 
-  const { docs } = req.body || {};
-  if (!Array.isArray(docs) || docs.length === 0) {
-    return res.status(400).json({ error: 'Body must contain a non-empty "docs" array' });
-  }
+def split_dense_policies(title: str, category: str, content: str, max_chunk_chars: int = 850) -> list[str]:
+    # 1. Remove "Back to Top" noise and normalize non-breaking spaces (\xa0) to regular spaces
+    cleaned = content.replace('\xa0', ' ').strip()
+    cleaned = re.sub(r'\s*Back to Top\s*', '\n', cleaned)
 
-  try {
-    // 1. Verify or create collection with named dense + BM25 sparse vectors
-    const checkRes = await fetch(`${QDRANT_URL}/collections/${COLLECTION_NAME}`, {
-      headers: { 'api-key': QDRANT_API_KEY }
-    });
+    # 2. Split before "Something Policy:" (with colon)
+    normalized = re.sub(r'(?<!^)(?<!\n)([A-Z][a-zA-Z0-9\s&-]{2,40}Policy:)', r'\n\1', cleaned)
 
-    if (checkRes.status === 404) {
-      const createRes = await fetch(`${QDRANT_URL}/collections/${COLLECTION_NAME}`, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          'api-key': QDRANT_API_KEY
-        },
-        body: JSON.stringify({
-          vectors: {
-            dense: { size: 384, distance: 'Cosine' }
-          },
-          sparse_vectors: {
-            bm25: { modifier: 'idf' }
-          }
-        })
-      });
-      if (!createRes.ok) {
-        const errJson = await createRes.json();
-        throw new Error(`Failed to create collection: ${JSON.stringify(errJson)}`);
-      }
-    }
+    # 3. Split before ALL-CAPS FAQ questions ending in '?'
+    normalized = re.sub(r'\s{2,}([A-Z0-9\s,\'\"-]{10,}\?)', r'\n\1', normalized)
 
-    // 2. Format points using Qdrant Cloud Inference for both dense and BM25
-    const baseId = Date.now() * 1000;
-    const points = docs.map((doc, i) => ({
-      id: baseId + i,
-      vector: {
-        dense: {
-          text: doc.text,
-          model: DENSE_MODEL
-        },
-        bm25: {
-          text: doc.text,
-          model: SPARSE_MODEL
-        }
-      },
-      payload: {
-        text: doc.text,
-        ...(doc.metadata || {})
-      }
-    }));
+    # 4. Split before "<Vendor Name> Return Policy" entries (separated by 2+ spaces)
+    normalized = re.sub(r'\s{2,}([A-Za-z0-9®™&\'. -]{2,45}\s+Return Policy\b)', r'\n\1', normalized)
 
-    // 3. Upsert points into Qdrant Cloud
-    const upsertRes = await fetch(`${QDRANT_URL}/collections/${COLLECTION_NAME}/points?wait=true`, {
-      method: 'PUT',
-      headers: {
-        'Content-Type': 'application/json',
-        'api-key': QDRANT_API_KEY
-      },
-      body: JSON.stringify({ points })
-    });
+    segments = [seg.strip() for seg in normalized.split('\n') if seg.strip()]
+    prefix = f"[{title} - {category}] " if category else f"[{title}] "
+    chunks = []
+    current_chunk = ""
 
-    const resultData = await upsertRes.json();
-    if (!upsertRes.ok) {
-      throw new Error(`Qdrant upsert failed: ${JSON.stringify(resultData)}`);
-    }
+    for seg in segments:
+        # Collapse extra internal spaces inside a single segment for cleaner tokens
+        seg = re.sub(r'\s{2,}', ' | ', seg)
 
-    return res.status(200).json({ status: 'success', count: points.length });
-  } catch (err) {
-    return res.status(500).json({ error: err.message });
-  }
-};
+        # Hard-wrap fallback (breaks at period first, otherwise last space—never mid-word)
+        while len(seg) > max_chunk_chars:
+            split_idx = seg.rfind(". ", 0, max_chunk_chars)
+            if split_idx == -1:
+                split_idx = seg.rfind(" ", 0, max_chunk_chars)
+            if split_idx <= 0:
+                split_idx = max_chunk_chars
+            else:
+                split_idx += 1
+
+            if current_chunk:
+                chunks.append(prefix + current_chunk.strip())
+                current_chunk = ""
+            chunks.append(prefix + seg[:split_idx].strip())
+            seg = seg[split_idx:].strip()
+
+        if current_chunk and len(current_chunk) + len(seg) + 2 > max_chunk_chars:
+            chunks.append(prefix + current_chunk.strip())
+            current_chunk = seg
+        else:
+            current_chunk = f"{current_chunk}\n{seg}".strip() if current_chunk else seg
+
+    if current_chunk:
+        chunks.append(prefix + current_chunk.strip())
+
+    return chunks
+
+
+def post_batch_with_retry(batch: list[dict], max_retries: int = 3) -> None:
+    for attempt in range(1, max_retries + 1):
+        try:
+            resp = requests.post(VERCEL_INGEST_URL, json={"docs": batch}, timeout=45)
+            resp.raise_for_status()
+            return
+        except requests.RequestException as err:
+            if attempt == max_retries:
+                raise
+            wait_sec = attempt * 2
+            print(f"  Retry {attempt}/{max_retries} after error ({err}) — waiting {wait_sec}s...")
+            time.sleep(wait_sec)
+
+
+def ingest_csv():
+    all_docs = []
+
+    # utf-8-sig handles Excel's UTF-8 BOM if present; fallback to cp1252 if exported from older Windows Excel
+    try:
+        with open(CSV_FILE_PATH, mode="r", encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.DictReader(f))
+    except UnicodeDecodeError:
+        with open(CSV_FILE_PATH, mode="r", encoding="cp1252", newline="") as f:
+            rows = list(csv.DictReader(f))
+
+    for row_idx, row in enumerate(rows, start=1):
+        title = (row.get("Title") or "").strip()
+        category = (row.get("Categories") or "").strip()
+        content = (row.get("Content") or "").strip()
+
+        if not content:
+            continue
+
+        row_chunks = split_dense_policies(title, category, content)
+        for chunk_idx, chunk in enumerate(row_chunks):
+            all_docs.append({
+                "text": chunk,
+                "metadata": {
+                    "title": title,
+                    "category": category,
+                    "row_index": row_idx,
+                    "chunk_index": chunk_idx
+                }
+            })
+
+    if not all_docs:
+        print("No valid rows found in CSV.")
+        return
+
+    print(f"Parsed {len(rows)} CSV rows into {len(all_docs)} clean chunks.")
+    print("Sample chunk 1:", all_docs[0]["text"][:200] + "...")
+
+    # Batches of 35 balance speed with Qdrant Cloud Inference latency on Vercel
+    batch_size = 35
+    total_batches = (len(all_docs) + batch_size - 1) // batch_size
+
+    for i in range(0, len(all_docs), batch_size):
+        batch = all_docs[i : i + batch_size]
+        batch_num = (i // batch_size) + 1
+        post_batch_with_retry(batch)
+        print(f"Batch {batch_num}/{total_batches}: Ingested {min(i + batch_size, len(all_docs))}/{len(all_docs)} chunks")
+        time.sleep(0.3)
+
+    print("CSV Knowledge Base ingestion complete!")
+
+
+if __name__ == "__main__":
+    ingest_csv()
